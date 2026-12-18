@@ -35,13 +35,16 @@ object WhiteBalance {
         if (cm1 == null) return fallback(kelvin, tint)
         val t1 = illuminantCct(info.illuminant1); val t2 = illuminantCct(info.illuminant2)
         val m = if (cm2 == null) toMat(cm1) else {
-            val w = ((1.0 / kelvin - 1.0 / t2) / (1.0 / t1 - 1.0 / t2)).coerceIn(0.0, 1.0)
+            val den = 1.0 / t1 - 1.0 / t2
+            val w = if (kotlin.math.abs(den) < 1e-12) 1.0 else ((1.0 / kelvin - 1.0 / t2) / den).coerceIn(0.0, 1.0)
             val a = toMat(cm1); val b = toMat(cm2)
             Array(3) { i -> DoubleArray(3) { j -> a[i][j] * w + b[i][j] * (1 - w) } }
         }
         val xy = cctToXy(kelvin.toDouble())
         val xyz = doubleArrayOf(xy[0] / xy[1], 1.0, (1 - xy[0] - xy[1]) / xy[1])
         val n = Mat.mulVec(m, xyz)
+        // matriz estranha (resposta nula ou negativa num canal): usa a aproximação sem perfil em vez de NaN/infinito
+        if (n.any { !it.isFinite() || it <= 0.0 }) return fallback(kelvin, tint)
         var r = n[1] / n[0]; var b = n[1] / n[2]; var g = 1.0 - tint / 100.0
         val mn = minOf(r, g, b); r /= mn; g /= mn; b /= mn
         return RggbChannelVector(r.toFloat(), g.toFloat(), g.toFloat(), b.toFloat())

@@ -22,7 +22,7 @@ object LutExporter {
         val m = Mat.convert(gamut, Gamut.REC709)
         val sb = StringBuilder()
         sb.append("TITLE \"OCRE ${curve.label} para Rec.709\"\n")
-        sb.append("# Gerado pelo app OCRE. Entrada: ${curve.label} / ${gamut.label}. Saida: Rec.709 gamma 2.4\n")
+        sb.append("# Gerado pelo app OCRE. Entrada: ${curve.label} / ${gamut.label}. Saida: Rec.709 (OETF BT.709)\n")
         sb.append("LUT_3D_SIZE $size\n")
         for (b in 0 until size) for (g in 0 until size) for (r in 0 until size) {
             val lin = doubleArrayOf(dec(r / (size - 1.0)), dec(g / (size - 1.0)), dec(b / (size - 1.0)))

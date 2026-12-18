@@ -67,7 +67,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (granted) vm.reconfigure()
+        vm.onResume(granted)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

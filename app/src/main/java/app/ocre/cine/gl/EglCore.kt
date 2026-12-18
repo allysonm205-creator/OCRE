@@ -60,6 +60,7 @@ class EglCore {
     /** @param tenBit false para destinos de 8 bits: o H.264 do S23 recusa quadros RGBA 10:10:10:2 (erro 95). */
     fun createWindow(surface: Surface, tenBit: Boolean = true): EGLSurface =
         EGL14.eglCreateWindowSurface(display, if (!tenBit && mixedConfigs) config8 else config, surface, intArrayOf(EGL14.EGL_NONE), 0)
+            .also { if (it == EGL14.EGL_NO_SURFACE) error("eglCreateWindowSurface falhou (0x%x)".format(EGL14.eglGetError())) }
 
     fun createPbuffer(): EGLSurface = EGL14.eglCreatePbufferSurface(
         display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0
@@ -89,18 +90,22 @@ class EglCore {
                 GLES30.glCompileShader(s)
                 val ok = IntArray(1)
                 GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
-                if (ok[0] == 0) error("Shader: " + GLES30.glGetShaderInfoLog(s))
+                if (ok[0] == 0) { val log = GLES30.glGetShaderInfoLog(s); GLES30.glDeleteShader(s); error("Shader: $log") }
                 return s
             }
+            val v = sh(GLES30.GL_VERTEX_SHADER, vs)
+            val f = try { sh(GLES30.GL_FRAGMENT_SHADER, fs) } catch (e: Exception) { GLES30.glDeleteShader(v); throw e }
             val p = GLES30.glCreateProgram()
-            GLES30.glAttachShader(p, sh(GLES30.GL_VERTEX_SHADER, vs))
-            GLES30.glAttachShader(p, sh(GLES30.GL_FRAGMENT_SHADER, fs))
+            GLES30.glAttachShader(p, v)
+            GLES30.glAttachShader(p, f)
             GLES30.glBindAttribLocation(p, 0, "aPos")
             GLES30.glBindAttribLocation(p, 1, "aTex")
             GLES30.glLinkProgram(p)
+            // os shaders já estão no programa: marcá-los para apagar libera a memória quando o programa sair
+            GLES30.glDeleteShader(v); GLES30.glDeleteShader(f)
             val ok = IntArray(1)
             GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0)
-            if (ok[0] == 0) error("Link: " + GLES30.glGetProgramInfoLog(p))
+            if (ok[0] == 0) { val log = GLES30.glGetProgramInfoLog(p); GLES30.glDeleteProgram(p); error("Link: $log") }
             return p
         }
     }

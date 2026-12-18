@@ -75,9 +75,10 @@ enum class LogCurve(val label: String, val short: String, val gamut: Gamut, val 
         CLOG3 -> {
             val t = x / 0.9
             val ire = when {
-                t < -0.097465473 -> -0.36726845 * log10(-14.98325 * t + 1) + 0.12783901
-                t <= 0.097465473 -> 1.9754798 * t + 0.12512219
-                else -> 0.36726845 * log10(14.98325 * t + 1) + 0.12783901
+                // limites na entrada (±0,014); ±0,097465473 e 0,15277891 são os limites na saída (decodificação)
+                t < -0.014 -> -0.36726845 * log10(-14.98325 * t + 1) + 0.12783901
+                t <= 0.014 -> 1.9754798 * t + 0.12512219
+                else -> 0.36726845 * log10(14.98325 * t + 1) + 0.12240537
             }
             legalToFull(ire)
         }

@@ -7,7 +7,6 @@ import android.os.ParcelFileDescriptor
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.system.Os
 import java.io.File
 import java.nio.ByteBuffer
 
@@ -32,9 +31,23 @@ sealed class StorageTarget {
     class Saf(private val ctx: Context, val tree: Uri, val doc: Uri, override val label: String, override val external: Boolean) : StorageTarget() {
         private val cr get() = ctx.contentResolver
         override fun mkdir(name: String): StorageTarget {
-            val u = DocumentsContract.createDocument(cr, doc, DocumentsContract.Document.MIME_TYPE_DIR, name)
+            // reaproveita a pasta se já existir (senão o SAF cria "OCRE_LUTs (1)", "(2)"...)
+            val u = findChild(name, DocumentsContract.Document.MIME_TYPE_DIR)
+                ?: DocumentsContract.createDocument(cr, doc, DocumentsContract.Document.MIME_TYPE_DIR, name)
                 ?: error("Não foi possível criar a pasta $name")
             return Saf(ctx, tree, u, label, external)
+        }
+
+        private fun findChild(name: String, mime: String? = null): Uri? {
+            val child = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(doc))
+            return runCatching {
+                cr.query(child, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { c ->
+                    while (c.moveToNext()) if (c.getString(1) == name && (mime == null || c.getString(2) == mime))
+                        return@use DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+                    null
+                }
+            }.getOrNull()
         }
         override fun create(name: String, mime: String): ParcelFileDescriptor {
             val u = DocumentsContract.createDocument(cr, doc, mime, name) ?: error("Não foi possível criar $name")
@@ -48,9 +61,25 @@ sealed class StorageTarget {
                 }
             }
         }
-        override fun freeBytes(): Long = try {
-            cr.openFileDescriptor(doc, "r")?.use { Os.fstatvfs(it.fileDescriptor).let { s -> s.f_bavail * s.f_bsize } } ?: -1
-        } catch (_: Exception) { -1 }
+        /**
+         * Espaço livre do volume da pasta. Uma pasta SAF não abre como arquivo (o fstatvfs antigo sempre dava -1):
+         * pergunta ao provedor pela raiz dele e, se não souber, ao sistema pelo caminho do volume. -1 = desconhecido.
+         */
+        override fun freeBytes(): Long {
+            val rootId = DocumentsContract.getTreeDocumentId(tree).substringBefore(':')
+            runCatching {
+                cr.query(DocumentsContract.buildRootsUri(tree.authority ?: return@runCatching), arrayOf(
+                    DocumentsContract.Root.COLUMN_ROOT_ID, DocumentsContract.Root.COLUMN_AVAILABLE_BYTES), null, null, null)?.use { c ->
+                    while (c.moveToNext()) if (c.getString(0) == rootId && !c.isNull(1)) return c.getLong(1)
+                }
+            }
+            runCatching {
+                val sm = ctx.getSystemService(StorageManager::class.java)
+                val dir = sm.storageVolumes.firstOrNull { (it.uuid ?: "primary").equals(rootId, true) }?.directory
+                if (dir != null) return android.os.StatFs(dir.path).availableBytes
+            }
+            return -1
+        }
     }
 
     companion object {
@@ -104,17 +133,21 @@ object StorageBenchmark {
         val rnd = java.util.Random(7); val arr = ByteArray(chunk.capacity()); rnd.nextBytes(arr); chunk.put(arr)
         val pfd = target.create(name, "application/octet-stream")
         val t0 = System.nanoTime()
-        ParcelFileDescriptor.AutoCloseOutputStream(pfd).channel.use { ch ->
-            val n = totalMb / 16
-            for (i in 0 until n) {
-                chunk.position(0)
-                while (chunk.hasRemaining()) ch.write(chunk)
-                onProgress((i + 1f) / n)
+        try {
+            ParcelFileDescriptor.AutoCloseOutputStream(pfd).channel.use { ch ->
+                val n = totalMb / 16
+                for (i in 0 until n) {
+                    chunk.position(0)
+                    while (chunk.hasRemaining()) ch.write(chunk)
+                    onProgress((i + 1f) / n)
+                }
+                ch.force(true)
             }
-            ch.force(true)
+        } finally {
+            // falhou ou não, o arquivo de teste (até 1 GB) não pode ficar ocupando o disco
+            runCatching { target.delete(name) }
         }
         val sec = (System.nanoTime() - t0) / 1e9
-        target.delete(name)
         return Result(totalMb / sec, target.freeBytes())
     }
 }

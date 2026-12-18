@@ -107,7 +107,7 @@ class CameraInfo(val id: String, val chars: CC, val parentId: String? = null) {
         .filter { it.width >= 1280 && isVideoAspect(it) }
         .map { s ->
             val minDur = map!!.getOutputMinFrameDuration(SurfaceTexture::class.java, s)
-            VideoMode(s, if (minDur > 0) (1e9 / minDur).toInt() else 30)
+            VideoMode(s, if (minDur > 0) (1e9 / minDur).roundToInt() else 30)
         }
         .sortedByDescending { it.size.width * it.size.height }
 
@@ -122,7 +122,7 @@ class CameraInfo(val id: String, val chars: CC, val parentId: String? = null) {
     val rawModes: List<VideoMode> = if (!hasRaw || map == null) emptyList() else
         (map.getOutputSizes(ImageFormat.RAW_SENSOR) ?: emptyArray()).map { s ->
             val d = map.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, s)
-            VideoMode(s, if (d > 0) (1e9 / d).toInt() else 30)
+            VideoMode(s, if (d > 0) (1e9 / d).roundToInt() else 30)
         }.sortedByDescending { it.size.width * it.size.height }
 
     val label: String get() = buildString {

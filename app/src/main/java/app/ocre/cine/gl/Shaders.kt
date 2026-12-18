@@ -96,9 +96,9 @@ float encLog(float x) {
     if (c == 6) return x < 0.01 ? 5.6 * x + 0.125 : 0.241514 * log10f(x + 0.00873) + 0.598206;
     if (c == 7) {
         float t = x / 0.9; float ire;
-        if (t < -0.097465473) ire = -0.36726845 * log10f(-14.98325 * t + 1.0) + 0.12783901;
-        else if (t <= 0.097465473) ire = 1.9754798 * t + 0.12512219;
-        else ire = 0.36726845 * log10f(14.98325 * t + 1.0) + 0.12783901;
+        if (t < -0.014) ire = -0.36726845 * log10f(-14.98325 * t + 1.0) + 0.12783901;
+        else if (t <= 0.014) ire = 1.9754798 * t + 0.12512219;
+        else ire = 0.36726845 * log10f(14.98325 * t + 1.0) + 0.12240537;
         return (64.0 + ire * 876.0) / 1023.0;
     }
     if (c == 8) return x >= 0.00089 ? 0.344676 * log10f(0.555556 * x + 0.009468) + 0.790453 : 8.735631 * x + 0.092864;
@@ -141,7 +141,7 @@ uniform float uTime;
 uniform vec4 uRect;
 uniform float uRadius;
 
-float luma(vec3 c) { return dot(c, vec3(0.2627, 0.6780, 0.0593)); }
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }   // Rec.709 (os chamadores passam valores 709)
 float pv(vec2 t) { return sqrt(max(dot(uTo709 * toLinear(fetchRgb(t)), vec3(0.2126, 0.7152, 0.0722)), 0.0)); }
 
 vec3 falseColor(float stops) {
@@ -163,8 +163,13 @@ void main() {
     if (uView == 0) {
         col = rec;
     } else if (uView == 1) {
-        vec3 l709 = max(uTo709 * lin, 0.0);
-        col = vec3(rec709(tonemap(l709.r)), rec709(tonemap(l709.g)), rec709(tonemap(l709.b)));
+        if (uInput == 3) {
+            // SDR da câmera já vem com gama e tone map: mostra como está, sem comprimir as altas luzes de novo
+            col = clamp(fetchRgb(vTex), 0.0, 1.0);
+        } else {
+            vec3 l709 = max(uTo709 * lin, 0.0);
+            col = vec3(rec709(tonemap(l709.r)), rec709(tonemap(l709.g)), rec709(tonemap(l709.b)));
+        }
     } else {
         float y = max(luma(uTo709 * lin), 1e-6);
         col = falseColor(log2(y / 0.18));
@@ -190,7 +195,8 @@ void main() {
     // Zebra: nível da imagem normal (Rec.709), como numa câmera de cinema com LUT de monitor; vale com a curva log também.
     if (uZebra > 0.0) {
         vec3 z = max(uTo709 * lin, 0.0);
-        float y = luma(vec3(rec709(tonemap(z.r)), rec709(tonemap(z.g)), rec709(tonemap(z.b))));
+        float y = uInput == 3 ? luma(clamp(fetchRgb(vTex), 0.0, 1.0))
+                              : luma(vec3(rec709(tonemap(z.r)), rec709(tonemap(z.g)), rec709(tonemap(z.b))));
         float stripe = step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y + uTime * 40.0) / 14.0));
         if (y >= uZebra && stripe > 0.5) col = mix(col, vec3(0.0), 0.75) + vec3(0.25);
     }

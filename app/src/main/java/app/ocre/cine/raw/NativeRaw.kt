@@ -6,9 +6,9 @@ object NativeRaw {
     init { System.loadLibrary("ocreraw") }
 
     /**
-     * @param mode 12 = recorte 12 bits, 2 = binning 2x2 em 12 bits, 16 = recorte 16 bits
-     * @param shift deslocamento para levar o nível de branco do sensor a 12 bits (0 para sensores de 12 bits)
-     * @return bytes escritos em dst
+     * @param mode 12 = recorte 12 bits, 2 = binning 2x2 em 12 bits, 16 = recorte 16 bits, 18 = binning 2x2 em 16 bits
+     * @param shift deslocamento para levar o sensor a 12 bits: >0 para a esquerda (10 bits), <0 para a direita (14 bits)
+     * @return bytes escritos em dst, ou -1 se os buffers não forem diretos
      */
     @JvmStatic external fun pack(src: ByteBuffer, stride: Int, cropX: Int, cropY: Int, outW: Int, outH: Int,
                                  mode: Int, shift: Int, dst: ByteBuffer): Int

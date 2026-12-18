@@ -34,6 +34,13 @@ import app.ocre.cine.storage.StorageBenchmark
 import app.ocre.cine.storage.StorageTarget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
+import android.Manifest
+import android.content.pm.PackageManager
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,6 +65,8 @@ data class Scopes(val histogram: FloatArray = FloatArray(64), val waveform: IntA
 data class StorageState(
     val label: String = "",
     val external: Boolean = false,
+    /** Pasta escolhida pelo usuário (SAF), interna ou externa: dá para voltar ao padrão (Galeria). */
+    val custom: Boolean = false,
     val removable: List<String> = emptyList(),
     val freeBytes: Long = 0,
     val speedMbps: Double? = null,
@@ -184,6 +193,12 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
     private var mediaUri: Uri? = null
     private var statsJob: Job? = null
     private var configured: String? = null
+    /** Uma coisa por vez na câmera: abrir, reconfigurar, iniciar e parar gravação nunca se sobrepõem. */
+    private val camMutex = Mutex()
+    private val reconfigQueued = AtomicBoolean(false)
+    /** Gravação iniciando ou terminando: toques no botão de gravar são ignorados até acabar. */
+    private val recBusy = AtomicBoolean(false)
+    @Volatile private var paused = false
     private val prefs = ctx.getSharedPreferences("ocre", Context.MODE_PRIVATE)
 
     init {
@@ -267,20 +282,37 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
             else -> InputKind.SDR
         }
         val curve = s.activeCurve
-        renderer.params = RenderParams(curve, s.gamut, input, 1f, s.view, s.zebra, s.peaking, s.desqueeze)
+        // câmera lenta: o arquivo sai direto da câmera, em SDR; mostrar log no monitor enganaria
+        val view = if (s.mode == CaptureMode.SLOWMO && s.view == 0) 1 else s.view
+        renderer.params = RenderParams(curve, s.gamut, input, 1f, view, s.zebra, s.peaking, s.desqueeze, scopes = s.scopesOn)
     }
 
+    /**
+     * Pede uma reconfiguração. Pedidos seguidos (onResume, surfaceChanged, troca de lente) viram um só, e ele roda
+     * depois do que estiver em andamento, sempre com o estado mais recente.
+     */
     fun reconfigure() {
+        if (_ui.value.camera == null) return
+        if (!reconfigQueued.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.Default) {
+            camMutex.withLock {
+                reconfigQueued.set(false)
+                doReconfigure()
+            }
+        }
+    }
+
+    private suspend fun doReconfigure() {
         val s = _ui.value
         val info = s.camera ?: return
-        if (s.recording) return
-        viewModelScope.launch(Dispatchers.Default) {
+        if (s.recording || paused) return
+        run {
             try {
                 _ui.update { it.copy(busy = "Configurando câmera…") }
                 renderer.sensorOrientation = info.chars.get(android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
                 camera.open(info)
                 rawRec?.release(); rawRec = null
-                val surf = renderer.cameraSurface ?: return@launch
+                val surf = renderer.cameraSurface ?: return
                 when (s.mode) {
                     CaptureMode.VIDEO -> {
                         val hlg = s.hlgCapture
@@ -305,6 +337,8 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 configured = "${info.id}-${s.mode}"
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 Log.e(TAG, "reconfigure", e)
                 toast(e.message ?: "Falha ao configurar")
@@ -315,6 +349,24 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------- ajustes ----------
+    /**
+     * Ajuste manual de exposição. Saindo do Auto, parte do ISO e do obturador que o Auto estava usando
+     * (senão o outro parâmetro volta ao valor antigo e o brilho salta).
+     */
+    fun setManualExposure(f: (CaptureSettings) -> CaptureSettings) = setCap { c ->
+        val r = _ui.value.readout
+        val base = if (c.autoExposure) c.copy(
+            autoExposure = false,
+            iso = if (r.iso > 0) r.iso else c.iso,
+            shutterNs = if (r.shutterNs > 0) r.shutterNs else c.shutterNs,
+        ) else c
+        f(base)
+    }
+
+    fun toggleAutoExposure() {
+        if (_ui.value.cap.autoExposure) setManualExposure { it } else setCap { it.copy(autoExposure = true) }
+    }
+
     fun setCap(f: (CaptureSettings) -> CaptureSettings) {
         _ui.update { it.copy(cap = f(it.cap)) }; save(_ui.value)
         pushRender()
@@ -403,12 +455,37 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- gravação ----------
     fun toggleRecord() {
-        val s = _ui.value
+        if (!recBusy.compareAndSet(false, true)) return   // segundo toque enquanto inicia ou termina
         viewModelScope.launch(Dispatchers.IO) {
-            try { if (s.recording) stopRecording() else startRecording() }
-            catch (e: Exception) { Log.e(TAG, "rec", e); toast("Erro na gravação: ${e.message}"); _ui.update { it.copy(recording = false) } }
+            try {
+                camMutex.withLock {
+                    if (_ui.value.recording) stopRecording()
+                    else try { startRecording() } catch (e: Exception) { rollbackStart(); throw e }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "rec", e); toast("Erro na gravação: ${e.message}"); _ui.update { it.copy(recording = false, busy = null) }
+            } finally { recBusy.set(false) }
         }
     }
+
+    /** O início falhou no meio: desfaz tudo para não sobrar codificador aberto nem vídeo pendente na Galeria. */
+    private fun rollbackStart() {
+        statsJob?.cancel()
+        rawRec?.takeIf { it.recording }?.let { runCatching { it.stop() } }
+        if (!slowDirect) renderer.setEncoder(null, 0, 0) else camera.stopRepeating()
+        videoRec?.let { runCatching { it.stop() } }; videoRec = null
+        pendingRec?.let { runCatching { it.stop() } }; pendingRec = null
+        runCatching { videoPfd?.close() }; videoPfd = null
+        mediaUri?.let { runCatching { ctx.contentResolver.delete(it, null, null) } }; mediaUri = null
+        // na câmera lenta a sessão pode ter ficado com o codificador como saída: volta para a sessão do monitor
+        val wasSlow = slowDirect || _ui.value.mode == CaptureMode.SLOWMO
+        slowDirect = false
+        if (wasSlow) reconfigure()
+    }
+    /** Gravador já criado, antes de virar [videoRec]: o rollback precisa dele para fechar. */
+    private var pendingRec: VideoRecorder? = null
+
+    private fun micAllowed() = ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     private var slowDirect = false
 
@@ -418,11 +495,12 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
         when (s.mode) {
             CaptureMode.RAW -> {
                 val rr = rawRec ?: error("RAW não está pronto")
+                if (s.audio && !micAllowed()) toast("Sem permissão de microfone: gravando sem som")
                 val free = target.freeBytes()
                 if (free in 0 until rr.plan.frameBytes * 48) error("Pouco espaço livre no destino")
                 val rot = (ctx.getSystemService(android.content.Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager)
                     .getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation ?: android.view.Surface.ROTATION_90
-                rr.start(target, s.audio, rot * 90)
+                rr.start(target, s.audio && micAllowed(), rot * 90)
             }
             else -> {
                 val slow = s.mode == CaptureMode.SLOWMO
@@ -435,11 +513,13 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
                 } else { mediaUri = null; target.create(name, "video/mp4") }
                 videoPfd = pfd
                 val cfg = VideoConfig(size.width, size.height, fps, minOf(s.bitrateMbps, s.codec.maxMbps) * 1_000_000, tenBit = hlgPath, preferAvc = s.codec == VideoCodec.AVC,
-                    hlgTag = s.activeCurve == LogCurve.HLG && hlgPath, audio = s.audio && !slow,
+                    hlgTag = s.activeCurve == LogCurve.HLG && hlgPath, audio = s.audio && !slow && micAllowed(),
                     playbackFps = if (slow) s.slowmoConform else 0, realtimeClock = info.timestampRealtime,
                     rotationHint = renderer.orientationHint(currentRotationDeg().also { renderer.recordRotation = it }))
+                if (s.audio && !slow && !micAllowed()) toast("Sem permissão de microfone: gravando sem som")
                 val rec = if (slow) VideoRecorder(cfg.copy(rotationHint = directHint(info)), pfd.fileDescriptor)
                     else VideoRecorder(cfg, pfd.fileDescriptor)
+                pendingRec = rec
                 if (slow) {
                     // câmera -> codificador direto, a 240 fps; o monitor continua pelo GL a ~60
                     val surf = renderer.cameraSurface ?: error("Monitor não está pronto")
@@ -450,7 +530,8 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
                     renderer.setEncoder(rec.inputSurface, size.width, size.height, tenBit = hlgPath)
                     rec.start()
                 }
-                videoRec = rec
+                if (rec.audioUnavailable) toast("Microfone indisponível: gravando sem som")
+                videoRec = rec; pendingRec = null
             }
         }
         _ui.update { it.copy(recording = true, recSeconds = 0.0, recBytes = 0, rawDropped = 0, rawWritten = 0) }
@@ -460,7 +541,8 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
     private fun stopRecording(resume: Boolean = true) {
         statsJob?.cancel()
         _ui.update { it.copy(busy = "Finalizando arquivo…") }
-        rawRec?.takeIf { it.recording }?.stop()
+        val rr = rawRec?.takeIf { it.recording }
+        rr?.stop()
         var empty = false
         videoRec?.let { rec ->
             if (slowDirect) camera.stopRepeating() else renderer.setEncoder(null, 0, 0)
@@ -473,7 +555,7 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
         }
         videoRec = null
         val s = _ui.value
-        val msg = if (empty) "Nada foi gravado: o codificador recusou o formato" else if (s.mode == CaptureMode.RAW) "RAW salvo: ${s.rawWritten} quadros, ${s.rawDropped} perdidos" else if (target is StorageTarget.Local) "Vídeo salvo na Galeria, em Movies/OCRE" else "Vídeo salvo em ${target.label}"
+        val msg = if (empty) "Nada foi gravado: o codificador recusou o formato" else if (s.mode == CaptureMode.RAW) "RAW salvo: ${rr?.written?.get() ?: s.rawWritten} quadros, ${rr?.dropped?.get() ?: s.rawDropped} perdidos${if (rr?.audioFailed == true) " (sem áudio)" else ""}" else if (target is StorageTarget.Local) "Vídeo salvo na Galeria, em Movies/OCRE" else "Vídeo salvo em ${target.label}"
         _ui.update { it.copy(recording = false, busy = null) }
         // a sessão de gravação lenta tinha o codificador como saída: volta para a sessão só com o monitor
         if (slowDirect) { slowDirect = false; if (resume) reconfigure() }
@@ -495,8 +577,11 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
                 val rr = rawRec
                 val vr = videoRec
                 vr?.failure?.let { f ->
-                    runCatching { stopRecording() }
-                    toast("Gravação interrompida: $f. O trecho até aqui foi salvo.")
+                    // parar bloqueia (espera o arquivo fechar): nunca na thread principal
+                    launch(Dispatchers.IO + NonCancellable) {
+                        camMutex.withLock { if (videoRec === vr) runCatching { stopRecording() } }
+                        toast("Gravação interrompida: $f. O trecho até aqui foi salvo.")
+                    }
                     return@launch
                 }
                 _ui.update {
@@ -520,8 +605,12 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
             target = StorageTarget.internalDefault(ctx)
             prefs.edit().remove("tree").apply()
         } else {
-            ctx.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-            target = StorageTarget.fromTree(ctx, tree)
+            try {
+                ctx.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                target = StorageTarget.fromTree(ctx, tree)
+            } catch (e: Exception) {
+                Log.e(TAG, "setFolder", e); toast("Não foi possível usar essa pasta: ${e.message}"); return
+            }
             prefs.edit().putString("tree", tree.toString()).apply()
         }
         _ui.update { it.copy(storage = it.storage.copy(speedMbps = null)) }
@@ -532,14 +621,18 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             val speed = prefs.getFloat("speed:${target.label}", -1f).takeIf { it > 0 }?.toDouble()
             _ui.update {
-                it.copy(storage = it.storage.copy(label = target.label, external = target.external,
+                it.copy(storage = it.storage.copy(label = target.label, external = target.external, custom = target is StorageTarget.Saf,
                     removable = StorageTarget.removableVolumes(ctx), freeBytes = target.freeBytes(), speedMbps = speed ?: it.storage.speedMbps))
             }
         }
     }
 
+    private val benchBusy = AtomicBoolean(false)
+    private val lutBusy = AtomicBoolean(false)
+
     fun benchmark() {
         if (_ui.value.recording) return
+        if (!benchBusy.compareAndSet(false, true)) return   // um teste por vez (é o mesmo arquivo)
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 _ui.update { it.copy(storage = it.storage.copy(benchmarking = 0f)) }
@@ -549,18 +642,19 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 _ui.update { it.copy(storage = it.storage.copy(benchmarking = null)) }
                 toast("Teste falhou: ${e.message}")
-            }
+            } finally { benchBusy.set(false) }
         }
     }
 
     fun exportLuts() {
+        if (!lutBusy.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 _ui.update { it.copy(busy = "Gerando LUTs…") }
                 val n = LutExporter.exportAll(target)
                 toast("$n LUTs salvas em ${target.label}/OCRE_LUTs")
             } catch (e: Exception) { toast("Falha: ${e.message}") }
-            finally { _ui.update { it.copy(busy = null) } }
+            finally { _ui.update { it.copy(busy = null) }; lutBusy.set(false) }
         }
     }
 
@@ -599,10 +693,21 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { delay(4000); _ui.update { if (it.message == m) it.copy(message = null) else it } }
     }
 
+    /** Fecha a câmera fora da thread principal: terminar um RAW longo pode levar dezenas de segundos. */
     fun onPause() {
-        if (_ui.value.recording) runCatching { stopRecording(resume = false) }
-        camera.close()
-        configured = null
+        paused = true
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+            camMutex.withLock {
+                if (_ui.value.recording) runCatching { stopRecording(resume = false) }
+                // se o app já voltou (onResume rodou antes), a câmera continua aberta
+                if (paused) { camera.close(); configured = null }
+            }
+        }
+    }
+
+    fun onResume(cameraAllowed: Boolean) {
+        paused = false
+        if (cameraAllowed) reconfigure()
     }
 
     override fun onCleared() {
@@ -619,6 +724,8 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
 object Fmt {
     fun shutter(ns: Long): String = if (ns <= 0) "—" else if (ns >= 500_000_000) "%.1fs".format(ns / 1e9) else "1/${(1e9 / ns).toInt()}"
     fun angle(ns: Long, fps: Int) = "${(ns * fps * 360 / 1e9).toInt()}°"
+    /** "12 GB livres", ou aviso quando o destino não informa o espaço. */
+    fun free(b: Long): String = if (b < 0) "espaço livre desconhecido" else "${bytes(b)} livres"
     fun bytes(b: Long): String = when {
         b >= 1L shl 40 -> "%.2f TB".format(b / 1099511627776.0)
         b >= 1L shl 30 -> "%.1f GB".format(b / 1073741824.0)

@@ -64,6 +64,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -104,7 +105,7 @@ private val pages = listOf(
 fun SettingsPanel(s: UiState, vm: CineViewModel, pickFolder: () -> Unit, page: Int, onPage: (Int) -> Unit, onClose: () -> Unit) {
     val t = LocalSpec.current
     val bgA by androidx.compose.animation.animateColorAsState(t.bg, Motion.colorTween(), label = "sbg")
-    BoxWithConstraints(Modifier.fillMaxSize().background(bgA).clickable(enabled = false) {}) {
+    BoxWithConstraints(Modifier.fillMaxSize().background(bgA).consumeTouches()) {
         val wide = maxWidth >= 640.dp
         BackHandler { if (!wide && page >= 0) onPage(-1) else onClose() }
         if (wide) {
@@ -334,7 +335,7 @@ private fun RawPage(s: UiState, vm: CineViewModel) {
         if (speed == null) {
             ActionRow(if (st.benchmarking != null) "Medindo a velocidade…" else "Medir a velocidade de gravação", "Grava 1 GB de teste e apaga em seguida", Icons.Rounded.Speed, enabled = st.benchmarking == null) { vm.benchmark() }
         } else {
-            NavRow("Velocidade sustentada", "%.0f MB/s · %s livres".format(speed, Fmt.bytes(st.freeBytes))) { vm.benchmark() }
+            NavRow("Velocidade sustentada", "%.0f MB/s · %s".format(speed, Fmt.free(st.freeBytes))) { vm.benchmark() }
         }
         AnimatedVisibility(st.benchmarking != null) {
             LinearProgressIndicator(progress = { st.benchmarking ?: 0f }, color = LocalAccent.current, trackColor = Ocre.CartaoAlto,
@@ -366,7 +367,7 @@ private fun EstimateRow(p: RawPlan, speed: Double?, free: Long, selected: Boolea
         Column(horizontalAlignment = Alignment.End) {
             Text(when { speed == null -> "não medido"; ok -> "OK"; marginal -> "No limite"; else -> "Lento demais" },
                 style = Ocre.resumo.copy(fontWeight = FontWeight.SemiBold, color = when { speed == null -> Ocre.Texto2; ok -> Ocre.Verde; marginal -> Ocre.Aviso; else -> Ocre.Gravacao }))
-            if (ok || marginal) Text(Fmt.minutes(free / (need * 1e6)), style = Ocre.resumo)
+            if ((ok || marginal) && free >= 0) Text(Fmt.minutes(free / (need * 1e6)), style = Ocre.resumo)
         }
         Box(Modifier.width(36.dp), contentAlignment = Alignment.CenterEnd) {
             if (selected) Icon(Icons.Rounded.Check, "Selecionado", tint = accent, modifier = Modifier.size(20.dp))
@@ -406,10 +407,10 @@ private fun AudioPage(s: UiState, vm: CineViewModel) {
 private fun StoragePage(s: UiState, vm: CineViewModel, pickFolder: () -> Unit) {
     val st = s.storage
     Card("Destino", "Vídeos no interno vão para a Galeria, em Movies/OCRE. Para SSD ou pendrive USB-C, escolha uma pasta nele.", rows {
-        add { NavRow(st.label, "${Fmt.bytes(st.freeBytes)} livres${st.speedMbps?.let { " · %.0f MB/s medidos".format(it) } ?: ""}") { vm.refreshStorage() } }
+        add { NavRow(st.label, "${Fmt.free(st.freeBytes)}${st.speedMbps?.let { " · %.0f MB/s medidos".format(it) } ?: ""}") { vm.refreshStorage() } }
         if (st.removable.isNotEmpty()) add { NavRow("Conectado agora", st.removable.joinToString()) { pickFolder() } }
         add { ActionRow("Escolher pasta", "No interno ou num armazenamento USB", Icons.Rounded.Folder) { pickFolder() } }
-        if (st.external) add { ActionRow("Voltar para a pasta interna") { vm.setFolder(null) } }
+        if (st.custom) add { ActionRow("Voltar para a pasta padrão (Galeria)") { vm.setFolder(null) } }
         add { ActionRow(if (st.benchmarking != null) "Medindo…" else "Medir velocidade", null, Icons.Rounded.Speed, enabled = st.benchmarking == null) { vm.benchmark() } }
     })
     Card("LUTs", "Um .cube 33³ de cada curva para Rec.709, idêntico ao view assist. Funciona no DaVinci, Premiere, Final Cut, CapCut e LumaFusion.", rows {
@@ -517,3 +518,9 @@ private fun AboutPage(s: UiState) {
     FootNote("S-Log2/3 (Sony), LogC3/LogC4 (ARRI), V-Log (Panasonic), Canon Log 3 (Canon), F-Log/F-Log2 (Fujifilm), Log3G10 (RED), Film Gen 5 e DaVinci Intermediate (Blackmagic) e D-Log (DJI) são marcas dos respectivos fabricantes. O OCRE implementa as fórmulas publicadas para compatibilidade e não é afiliado a eles.")
 }
 
+/** Fundo opaco dos Ajustes: segura todos os toques e gestos (um clickable desligado deixava passar para a câmera). */
+private fun Modifier.consumeTouches(): Modifier = pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Final).changes.forEach { it.consume() }
+    }
+}

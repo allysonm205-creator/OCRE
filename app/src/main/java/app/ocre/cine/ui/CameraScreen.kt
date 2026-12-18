@@ -78,6 +78,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -426,7 +427,10 @@ private fun Chrome(s: UiState, vm: CineViewModel, lay: Lay, dial: Dial, onDial: 
         ) { vm.update(false) { it.copy(view = when (it.view) { 1 -> 0; 0 -> 2; else -> 1 }) } }
     }
     val icons2: @Composable () -> Unit = {
-        GlassIcon(if (s.audio) Icons.Rounded.Mic else Icons.Rounded.MicOff, "Áudio", active = !s.audio) { vm.update(false) { it.copy(audio = !it.audio) } }
+        GlassIcon(if (s.audio) Icons.Rounded.Mic else Icons.Rounded.MicOff, "Áudio", active = !s.audio) {
+            // o gravador já em curso não muda: o som vale para a próxima gravação
+            if (s.recording) vm.toast("Pare a gravação para ligar ou desligar o som") else vm.update(false) { it.copy(audio = !it.audio) }
+        }
         GlassIcon(Icons.Rounded.BarChart, "Forma de onda e histograma", active = s.scopesOn) { vm.update(false) { it.copy(scopesOn = !it.scopesOn) } }
     }
     val scopesAt = Modifier.offset { IntOffset(((lay.img.left + 10) * density).roundToInt(), ((lay.img.top + 10) * density).roundToInt()) }
@@ -554,7 +558,7 @@ private fun StatusPill(s: UiState, stacked: Boolean, onClick: () -> Unit) {
                 val curve = when (s.mode) { CaptureMode.VIDEO -> s.activeCurve.short; CaptureMode.RAW -> "DNG"; else -> "Rec.709" }
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(if (t.capsLabels) curve.uppercase() else curve, style = Ocre.legenda.copy(color = accent, fontSize = 10.sp), maxLines = 1)
-                    Text("· " + Fmt.minutes(remain), style = Ocre.legenda.copy(fontSize = 10.sp, color = t.text2), maxLines = 1)
+                    if (s.storage.freeBytes >= 0) Text("· " + Fmt.minutes(remain), style = Ocre.legenda.copy(fontSize = 10.sp, color = t.text2), maxLines = 1)
                 }
             }
         }
@@ -982,21 +986,21 @@ private fun DialPanel(d: Dial, s: UiState, vm: CineViewModel) {
                 val stops = isoStops(ir.lower, ir.upper)
                 Chips {
                     ZebraChip(s, vm)
-                    GlassChip("Auto", c.autoExposure) { vm.setCap { it.copy(autoExposure = !it.autoExposure, iso = s.readout.iso.coerceAtLeast(ir.lower), shutterNs = if (s.readout.shutterNs > 0) s.readout.shutterNs else it.shutterNs) } }
+                    GlassChip("Auto", c.autoExposure) { vm.toggleAutoExposure() }
                 }
                 val cur = if (c.autoExposure) s.readout.iso else c.iso
-                Ruler(stops.map { it.toString() }, stops.indexOfNearest(cur)) { i -> vm.setCap { it.copy(autoExposure = false, iso = stops[i]) } }
+                Ruler(stops.map { it.toString() }, stops.indexOfNearest(cur)) { i -> vm.setManualExposure { it.copy(iso = stops[i]) } }
             }
             Dial.SHUTTER -> {
                 val er = info.exposureRange ?: return@PanelBox
                 val opts = shutterOptions(fps).filter { it in er.lower..er.upper }
                 Chips {
-                    GlassChip("Auto", c.autoExposure) { vm.setCap { it.copy(autoExposure = !it.autoExposure) } }
-                    GlassChip("180°", !c.autoExposure && abs(c.shutterNs - 500_000_000L / fps) < 200_000) { vm.setCap { it.copy(autoExposure = false, shutterNs = 500_000_000L / fps) } }
+                    GlassChip("Auto", c.autoExposure) { vm.toggleAutoExposure() }
+                    GlassChip("180°", !c.autoExposure && abs(c.shutterNs - 500_000_000L / fps) < 200_000) { vm.setManualExposure { it.copy(shutterNs = 500_000_000L / fps) } }
                     if (!c.autoExposure) Text(Fmt.angle(c.shutterNs, fps), style = Ocre.legenda, modifier = Modifier.padding(start = 4.dp, top = 10.dp))
                 }
                 val cur = if (c.autoExposure) s.readout.shutterNs else c.shutterNs
-                Ruler(opts.map { Fmt.shutter(it) }, opts.indexOfNearestL(cur)) { i -> vm.setCap { it.copy(autoExposure = false, shutterNs = opts[i]) } }
+                Ruler(opts.map { Fmt.shutter(it) }, opts.indexOfNearestL(cur)) { i -> vm.setManualExposure { it.copy(shutterNs = opts[i]) } }
             }
             Dial.WB -> {
                 Chips {
@@ -1076,31 +1080,35 @@ private fun Ruler(labels: List<String>, index: Int, labelEvery: Int = 3, onIndex
     var dragging by remember { mutableStateOf(false) }
     LaunchedEffect(index) { if (!dragging && abs(pos.value - index) > 0.01f && !pos.isRunning) pos.animateTo(index.toFloat(), Motion.fluid()) }
     val shown = pos.value.roundToInt().coerceIn(0, labels.lastIndex)
+    // o gesto vive mais que uma recomposição: sempre chama a versão atual do callback
+    val onIndexNow by rememberUpdatedState(onIndex)
     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
         RollingText(labels[shown], Ocre.valor.copy(fontSize = 18.sp, color = accent))
         Canvas(
             Modifier.fillMaxWidth().height(34.dp).clipToBounds().pointerInput(labels.size) {
                 var last = shown
                 var vel = 0f
+                var drag = 0f   // posição do arraste somada aqui, na hora: vários eventos num quadro não se perdem
                 detectHorizontalDragGestures(
-                    onDragStart = { dragging = true; last = pos.value.roundToInt(); vel = 0f },
+                    onDragStart = { dragging = true; drag = pos.value; last = drag.roundToInt(); vel = 0f },
                     onDragEnd = {
                         dragging = false
-                        val target = (pos.value + vel * 6f).roundToInt().coerceIn(0, labels.lastIndex)
+                        val target = (drag + vel * 6f).roundToInt().coerceIn(0, labels.lastIndex)
                         scope.launch {
                             pos.animateTo(target.toFloat(), spring(dampingRatio = 0.72f, stiffness = 260f)) {
                                 val i = value.roundToInt().coerceIn(0, labels.lastIndex)
-                                if (i != last) { last = i; haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onIndex(i) }
+                                if (i != last) { last = i; haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onIndexNow(i) }
                             }
                         }
                     },
                     onDragCancel = { dragging = false },
                 ) { _, dx ->
                     vel = vel * 0.6f + (-dx / stepPx) * 0.4f
-                    val v = (pos.value - dx / stepPx).coerceIn(0f, labels.lastIndex.toFloat())
+                    drag = (drag - dx / stepPx).coerceIn(0f, labels.lastIndex.toFloat())
+                    val v = drag
                     scope.launch { pos.snapTo(v) }
                     val i = v.roundToInt()
-                    if (i != last) { last = i; haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onIndex(i) }
+                    if (i != last) { last = i; haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onIndexNow(i) }
                 }
             },
         ) {

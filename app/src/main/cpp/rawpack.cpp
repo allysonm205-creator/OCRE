@@ -17,6 +17,23 @@ Java_app_ocre_cine_raw_NativeRaw_pack(JNIEnv* env, jclass, jobject src, jint str
     auto* d = static_cast<uint8_t*>(env->GetDirectBufferAddress(dst));
     if (!s || !d) return -1;
     size_t o = 0;
+    // binning 2x2 da mesma cor (metade da resolução, menos ruído): mode 2 = saída 12 bits, mode 18 = saída 16 bits
+    auto binned = [&](int ox, int oy) -> uint32_t {
+        int ix = cropX + (ox >> 1) * 4 + (ox & 1);
+        int iy = cropY + (oy >> 1) * 4 + (oy & 1);
+        return (px(s, stride, ix, iy) + px(s, stride, ix + 2, iy) +
+                px(s, stride, ix, iy + 2) + px(s, stride, ix + 2, iy + 2) + 2) >> 2;
+    };
+    if (mode == 18) {
+        for (int y = 0; y < outH; y++) {
+            for (int x = 0; x < outW; x++) {
+                uint32_t v = binned(x, y);
+                d[o++] = (uint8_t)(v & 0xFF);
+                d[o++] = (uint8_t)(v >> 8);
+            }
+        }
+        return (jint)o;
+    }
     if (mode == 16) {  // 16 bits sem empacotar (compatibilidade máxima)
         for (int y = 0; y < outH; y++) {
             memcpy(d + o, s + (size_t)(y + cropY) * stride + (size_t)cropX * 2, (size_t)outW * 2);
@@ -24,7 +41,12 @@ Java_app_ocre_cine_raw_NativeRaw_pack(JNIEnv* env, jclass, jobject src, jint str
         }
         return (jint)o;
     }
-    const bool bin = (mode == 2);  // binning 2x2 da mesma cor (metade da resolução, menos ruído)
+    const bool bin = (mode == 2);
+    // shift > 0: sensor de 10 bits levado a 12; shift < 0: sensor de 14 bits reduzido a 12. Satura em vez de dar a volta.
+    auto to12 = [&](uint32_t v) -> uint32_t {
+        v = shift >= 0 ? (v << shift) : (v >> (-shift));
+        return v > 0xFFFu ? 0xFFFu : v;
+    };
     for (int y = 0; y < outH; y++) {
         for (int x = 0; x < outW; x += 2) {
             uint32_t a, b;
@@ -32,16 +54,10 @@ Java_app_ocre_cine_raw_NativeRaw_pack(JNIEnv* env, jclass, jobject src, jint str
                 a = px(s, stride, cropX + x, cropY + y);
                 b = px(s, stride, cropX + x + 1, cropY + y);
             } else {
-                auto binned = [&](int ox, int oy) -> uint32_t {
-                    int ix = cropX + (ox >> 1) * 4 + (ox & 1);
-                    int iy = cropY + (oy >> 1) * 4 + (oy & 1);
-                    return (px(s, stride, ix, iy) + px(s, stride, ix + 2, iy) +
-                            px(s, stride, ix, iy + 2) + px(s, stride, ix + 2, iy + 2) + 2) >> 2;
-                };
                 a = binned(x, y);
                 b = binned(x + 1, y);
             }
-            a = (a << shift) & 0xFFF; b = (b << shift) & 0xFFF;
+            a = to12(a); b = to12(b);
             d[o++] = (uint8_t)(a >> 4);
             d[o++] = (uint8_t)(((a & 0xF) << 4) | (b >> 8));
             d[o++] = (uint8_t)(b & 0xFF);

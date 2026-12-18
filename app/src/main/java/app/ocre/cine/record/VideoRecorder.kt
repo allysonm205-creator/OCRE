@@ -53,6 +53,8 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
     /** Codec e taxa realmente usados (podem diferir do pedido se o codificador tiver limite). */
     var codecLabel = ""; private set
     private val slowFactor = if (cfg.playbackFps > 0) cfg.fps.toDouble() / cfg.playbackFps else 1.0
+    /** Pedido com som, mas o microfone não abriu (sem permissão ou ocupado): o vídeo segue sem áudio. Antes do init. */
+    var audioUnavailable = false; private set
 
     init {
         // Escolhe o codificador: HEVC primeiro (hardware preferido); se nenhum aceitar o formato, H.264.
@@ -99,17 +101,32 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
             if (cfg.fps > 60) setInteger(MediaFormat.KEY_OPERATING_RATE, cfg.fps)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
         }
-        video = MediaCodec.createByCodecName(chosen.first.name)
-        video.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        inputSurface = video.createInputSurface()
-        if (cfg.audio && slowFactor == 1.0) setupAudio()
+        // se algo falhar daqui em diante, nada fica aberto (codificador, superfície, muxer)
+        var vc: MediaCodec? = null; var surf: Surface? = null
+        try {
+            vc = MediaCodec.createByCodecName(chosen.first.name)
+            vc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            surf = vc.createInputSurface()
+            if (cfg.audio && slowFactor == 1.0) setupAudio()
+        } catch (e: Exception) {
+            runCatching { surf?.release() }; runCatching { vc?.release() }
+            releaseAudio(); runCatching { muxer.release() }
+            throw e
+        }
+        video = vc!!; inputSurface = surf!!
     }
 
     @SuppressLint("MissingPermission")
     private fun setupAudio() {
         val rate = 48000
         val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
-        audioRecord = AudioRecord(cfg.audioSource, rate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf * 4, 32768))
+        val ar = runCatching { AudioRecord(cfg.audioSource, rate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT, max(minBuf * 4, 32768)) }.getOrNull()
+        if (ar == null || ar.state != AudioRecord.STATE_INITIALIZED) {
+            ar?.release(); audioUnavailable = true
+            Log.w("OcreRec", "microfone indisponível: gravando sem áudio")
+            return
+        }
+        audioRecord = ar
         val af = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 2).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, 320_000)
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
@@ -120,18 +137,27 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
         }
     }
 
+    private fun releaseAudio() {
+        runCatching { audioRecord?.release() }; audioRecord = null
+        runCatching { audioCodec?.release() }; audioCodec = null
+    }
+
     private var vThread: Thread? = null
     private var aThread: Thread? = null
 
     fun start() {
+        // áudio primeiro: se o microfone falhar aqui, o vídeo grava sem som em vez de não gravar
+        audioCodec?.let { ac ->
+            try { ac.start(); audioRecord!!.startRecording() }
+            catch (e: Exception) { Log.w("OcreRec", "áudio não iniciou", e); runCatching { ac.stop() }; releaseAudio(); audioUnavailable = true }
+        }
         video.start()
         vThread = thread(name = "OcreVideoDrain") { guarded("vídeo") { drainVideo() } }
-        audioCodec?.let { ac ->
-            ac.start()
-            audioRecord!!.startRecording()
-            aThread = thread(name = "OcreAudio") { guarded("áudio") { audioLoop(ac) } }
-        }
+        audioCodec?.let { ac -> aThread = thread(name = "OcreAudio") { guarded("áudio") { audioLoop(ac) } } }
     }
+
+    /** Depois de [stop], os laços de saída desistem de esperar o fim do fluxo neste instante. */
+    @Volatile private var stopDeadlineNs = Long.MAX_VALUE
 
     private inline fun guarded(what: String, block: () -> Unit) {
         try { block() } catch (e: Exception) {
@@ -150,30 +176,40 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
         var framesRead = 0L
         val tmp = ShortArray(4096)
         val base = if (cfg.realtimeClock) AudioTimestamp.TIMEBASE_BOOTTIME else AudioTimestamp.TIMEBASE_MONOTONIC
+        var lastPts = -1L
         while (running) {
-            val idx = ac.dequeueInputBuffer(10_000)
-            if (idx >= 0) {
-                val n = ar.read(tmp, 0, tmp.size)
-                if (n > 0) {
-                    var peak = 0
-                    for (i in 0 until n) peak = max(peak, abs(tmp[i].toInt()))
-                    audioLevelDb = if (peak == 0) -90f else (20 * log10(peak / 32768.0)).toFloat()
-                    val ptsNs = if (ar.getTimestamp(ts, base) == AudioRecord.SUCCESS)
-                        ts.nanoTime + (framesRead - ts.framePosition) * 1_000_000_000L / 48000
-                    else nowClockNs()
-                    framesRead += n / 2
-                    val buf = ac.getInputBuffer(idx)!!
-                    buf.clear()
-                    buf.asShortBuffer().put(tmp, 0, n)
-                    val v0 = firstVideoPtsNs
-                    val pts = if (v0 < 0) -1 else (ptsNs - v0) / 1000
-                    if (pts >= 0) ac.queueInputBuffer(idx, 0, n * 2, pts, 0) else ac.queueInputBuffer(idx, 0, 0, 0, 0)
-                } else ac.queueInputBuffer(idx, 0, 0, 0, 0)
+            // lê o microfone sempre (o buffer dele não pode encher); só entrega ao AAC o que vem depois do 1º quadro
+            val n = ar.read(tmp, 0, tmp.size)
+            if (n > 0) {
+                var peak = 0
+                for (i in 0 until n) peak = max(peak, abs(tmp[i].toInt()))
+                audioLevelDb = if (peak == 0) -90f else (20 * log10(peak / 32768.0)).toFloat()
+                val ptsNs = if (ar.getTimestamp(ts, base) == AudioRecord.SUCCESS)
+                    ts.nanoTime + (framesRead - ts.framePosition) * 1_000_000_000L / 48000
+                else nowClockNs()
+                framesRead += n / 2
+                val v0 = firstVideoPtsNs
+                val pts = if (v0 < 0) -1 else (ptsNs - v0) / 1000
+                if (pts >= 0 && pts > lastPts) {
+                    val idx = ac.dequeueInputBuffer(20_000)
+                    if (idx >= 0) {
+                        val buf = ac.getInputBuffer(idx)!!
+                        buf.clear()
+                        buf.asShortBuffer().put(tmp, 0, n)
+                        ac.queueInputBuffer(idx, 0, n * 2, pts, 0)
+                        lastPts = pts
+                    }
+                }
             }
             drain(ac, info, false)
         }
-        val idx = ac.dequeueInputBuffer(50_000)
-        if (idx >= 0) ac.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+        // fim do fluxo: tenta por até meio segundo achar um buffer livre para o EOS
+        val until = System.nanoTime() + 500_000_000L
+        while (System.nanoTime() < until) {
+            val idx = ac.dequeueInputBuffer(20_000)
+            if (idx >= 0) { ac.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); break }
+            drain(ac, info, false)
+        }
         drain(ac, info, true)
     }
 
@@ -188,7 +224,7 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
         while (true) {
             val idx = codec.dequeueOutputBuffer(info, 10_000)
             when {
-                idx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!untilEos) return
+                idx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!untilEos || System.nanoTime() > stopDeadlineNs) return
                 idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> synchronized(lock) {
                     if (isVideo) vTrack = muxer.addTrack(codec.outputFormat) else aTrack = muxer.addTrack(codec.outputFormat)
                     val ready = vTrack >= 0 && (audioCodec == null || aTrack >= 0)
@@ -198,12 +234,14 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
                     val buf = codec.getOutputBuffer(idx)!!
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
                     if (info.size > 0) {
+                        // o 1º quadro de vídeo marca o zero do arquivo; o áudio passa a valer a partir dele,
+                        // sem esperar o muxer (que só inicia depois que o AAC recebe som de verdade)
+                        if (isVideo && firstVideoPtsNs < 0) firstVideoPtsNs = info.presentationTimeUs * 1000
                         synchronized(lock) {
                             while (!muxerStarted && running) lock.wait(100)
                             if (muxerStarted) {
                                 if (isVideo) {
                                     val raw = info.presentationTimeUs * 1000
-                                    if (firstVideoPtsNs < 0) firstVideoPtsNs = raw
                                     info.presentationTimeUs = ((raw - firstVideoPtsNs) / 1000 * slowFactor).toLong()
                                 }
                                 muxer.writeSampleData(if (isVideo) vTrack else aTrack, buf, info)
@@ -221,16 +259,17 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
     /** Para a gravação e fecha o arquivo. Bloqueia até terminar. */
     fun stop() {
         runCatching { video.signalEndOfInputStream() }
+        stopDeadlineNs = System.nanoTime() + 3_000_000_000L
         running = false
-        aThread?.join(2000)
-        vThread?.join(3000)
+        aThread?.join(4000)
+        vThread?.join(4000)
         try {
             synchronized(lock) { if (muxerStarted) muxer.stop() }
         } catch (e: Exception) { Log.e("OcreRec", "muxer.stop", e) }
         runCatching { muxer.release() }
         runCatching { video.stop(); video.release() }
-        runCatching { audioRecord?.stop(); audioRecord?.release() }
-        runCatching { audioCodec?.stop(); audioCodec?.release() }
+        runCatching { audioRecord?.stop() }; runCatching { audioRecord?.release() }
+        runCatching { audioCodec?.stop() }; runCatching { audioCodec?.release() }
         inputSurface.release()
     }
 }

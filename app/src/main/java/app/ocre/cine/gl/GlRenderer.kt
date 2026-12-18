@@ -32,6 +32,8 @@ data class RenderParams(
     val desqueeze: Float = 1f,
     /** Zoom digital na GPU (a alta velocidade da Samsung ignora o zoom da câmera). */
     val crop: Float = 1f,
+    /** Histograma e forma de onda visíveis: sem eles, a leitura da GPU (glReadPixels) não roda. */
+    val scopes: Boolean = false,
 )
 
 /**
@@ -222,8 +224,10 @@ class GlRenderer(private val onAnalysis: (ByteArray, Int, Int) -> Unit) {
     }
 
     fun setPreview(surface: Surface?, w: Int, h: Int) = runSync {
-        previewSurface?.let { egl.destroy(it) }
-        previewSurface = surface?.let { egl.createWindow(it, tenBit = false) }
+        // como no codificador: tira a superfície de "atual" antes de destruí-la
+        previewSurface?.let { egl.makeCurrent(pbuffer); egl.destroy(it) }
+        // falha aqui só deixa o monitor apagado até a próxima superfície (não derruba o app)
+        previewSurface = surface?.let { runCatching { egl.createWindow(it, tenBit = false) }.onFailure { e -> android.util.Log.e("OcreGL", "monitor", e) }.getOrNull() }
         previewW = w; previewH = h
     }
 
@@ -321,7 +325,7 @@ class GlRenderer(private val onAnalysis: (ByteArray, Int, Int) -> Unit) {
             }
             egl.swap(ps)
         }
-        if (ts - lastAnalysisTs >= 200_000_000L || ts < lastAnalysisTs) {
+        if (p.scopes && (ts - lastAnalysisTs >= 200_000_000L || ts < lastAnalysisTs)) {
             lastAnalysisTs = ts
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
             GLES30.glViewport(0, 0, anaW, anaH)

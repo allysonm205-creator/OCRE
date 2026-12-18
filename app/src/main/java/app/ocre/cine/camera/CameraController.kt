@@ -111,13 +111,19 @@ class CameraController(private val cm: CameraManager) {
         if (device != null && this.info?.openId == info.openId) { this.info = info; return }
         close()
         this.info = info
+        lastAutoTransform = null   // a matriz de cor é de cada lente
         device = suspendCoroutine { cont ->
             var resumed = false
+            /** Câmera perdida depois de aberta (outro app a tomou, erro do serviço): esquece o objeto fechado. */
+            fun forget(d: CameraDevice) { if (device === d) { session = null; device = null; lastBuilder = null } }
             cm.openCamera(info.openId, executor, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) { resumed = true; cont.resume(d) }
-                override fun onDisconnected(d: CameraDevice) { d.close(); if (!resumed) { resumed = true; cont.resumeWithException(IllegalStateException("Câmera desconectada")) } }
+                override fun onDisconnected(d: CameraDevice) {
+                    d.close(); forget(d)
+                    if (!resumed) { resumed = true; cont.resumeWithException(IllegalStateException("Câmera desconectada")) }
+                }
                 override fun onError(d: CameraDevice, e: Int) {
-                    d.close()
+                    d.close(); forget(d)
                     if (!resumed) { resumed = true; cont.resumeWithException(IllegalStateException("Erro ao abrir câmera ($e)")) }
                     else onError?.invoke("Erro da câmera ($e)")
                 }
@@ -288,27 +294,41 @@ class CameraController(private val cm: CameraManager) {
                     ))
                 }
             }
+            synchronized(this) { lastBuilder = b; lastPhys = phys }
             if (cs is CameraConstrainedHighSpeedCaptureSession) {
                 cs.setRepeatingBurst(cs.createHighSpeedRequestList(b.build()), cb, handler)
             } else {
                 cs.setRepeatingRequest(b.build(), cb, handler)
             }
+        } catch (e: IllegalStateException) {
+            // sessão trocada ou fechada enquanto o ajuste era montado: a próxima sessão aplica os ajustes de novo
+            Log.w(TAG, "apply numa sessão encerrada", e)
         } catch (e: Exception) {
             Log.e(TAG, "apply", e)
             onError?.invoke(e.message ?: "Falha ao aplicar ajustes")
         }
     }
 
+    /** Requisição completa da sessão atual (exposição, cor, foco, zoom, lente física): base do toque para focar. */
+    private var lastBuilder: CaptureRequest.Builder? = null
+    private var lastPhys: String? = null
+
     /** Dispara um ciclo de foco automático único (modo AF "toque"). */
     fun triggerAf() {
-        val cs = session ?: return; val dev = device ?: return
+        val cs = session ?: return
+        // alta velocidade só aceita listas de requisições; o foco por toque lá segue pelas regiões da sessão
+        if (cs is CameraConstrainedHighSpeedCaptureSession) return
         runCatching {
-            val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-            targets.forEach { b.addTarget(it) }
-            b.set(CaptureRequest.CONTROL_AF_MODE, M.CONTROL_AF_MODE_AUTO)
-            b.set(CaptureRequest.CONTROL_AF_TRIGGER, M.CONTROL_AF_TRIGGER_START)
-            meteringPoint?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
-            cs.capture(b.build(), null, handler)
+            // mesma requisição da sessão (ISO, obturador, cor, zoom...): o quadro do gatilho não pisca na gravação
+            val req = synchronized(this) {
+                val b = lastBuilder ?: return
+                fun <T> put(k: Key<T>, v: T) { b.set(k, v); lastPhys?.let { p -> runCatching { b.setPhysicalCameraKey(k, v, p) } } }
+                put(CaptureRequest.CONTROL_AF_TRIGGER, M.CONTROL_AF_TRIGGER_START)
+                val r = b.build()
+                put(CaptureRequest.CONTROL_AF_TRIGGER, M.CONTROL_AF_TRIGGER_IDLE)
+                r
+            }
+            cs.capture(req, null, handler)
         }
     }
 
@@ -358,7 +378,7 @@ class CameraController(private val cm: CameraManager) {
 
     fun close() {
         try { session?.close() } catch (_: Exception) {}
-        session = null
+        session = null; lastBuilder = null
         device?.close(); device = null
     }
 
