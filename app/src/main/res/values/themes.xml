@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Ocre" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/carvao</item>
+        <item name="android:statusBarColor">@color/carvao</item>
+        <item name="android:navigationBarColor">@color/carvao</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+    <color name="carvao">#141312</color>
+    <color name="areia">#EFE6D8</color>
+    <color name="ocre">#D9902F</color>
+    <color name="gravacao">#E5484D</color>
+</resources>

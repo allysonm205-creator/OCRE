@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- simbolo reduzido para a area segura do icone adaptativo -->
+    <group android:scaleX="0.72" android:scaleY="0.72" android:pivotX="54" android:pivotY="54">
+        <path android:strokeColor="#EFE6D8" android:strokeWidth="4.5"
+            android:pathData="M54,27a27,27 0,1 1,0 54a27,27 0,1 1,0 -54z" />
+        <path android:strokeColor="#D9902F" android:strokeWidth="6" android:strokeLineCap="round"
+            android:pathData="M33,72 C38,52 50,41 77,37" />
+        <path android:fillColor="#E5484D"
+            android:pathData="M77,32.5a4.5,4.5 0,1 1,0 9a4.5,4.5 0,1 1,0 -9z" />
+    </group>
+</vector>

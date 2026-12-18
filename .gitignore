@@ -1,0 +1,24 @@
+# Gradle / Android Studio
+.gradle/
+.kotlin/
+build/
+app/build/
+app/.cxx/
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+
+# Caminho do SDK desta máquina (cada um gera o seu)
+local.properties
+
+# Saídas e chaves
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Relatório de testes com fotos tiradas no aparelho
+relatorio/
+
+.DS_Store

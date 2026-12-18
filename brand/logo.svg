@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512">
+  <rect width="108" height="108" rx="24" fill="#141312"/>
+  <!-- anel da lente -->
+  <circle cx="54" cy="54" r="27" fill="none" stroke="#EFE6D8" stroke-width="4.5"/>
+  <!-- marcas de diafragma -->
+  <g stroke="#EFE6D8" stroke-width="2" stroke-linecap="round" opacity="0.45">
+    <line x1="54" y1="20" x2="54" y2="16"/>
+    <line x1="88" y1="54" x2="92" y2="54"/>
+    <line x1="54" y1="88" x2="54" y2="92"/>
+    <line x1="20" y1="54" x2="16" y2="54"/>
+  </g>
+  <!-- curva logaritmica atravessando a lente -->
+  <path d="M33 72 C38 52 50 41 77 37" fill="none" stroke="#D9902F" stroke-width="6" stroke-linecap="round"/>
+  <!-- ponto de gravacao -->
+  <circle cx="77" cy="37" r="4.5" fill="#E5484D"/>
+</svg>

@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(ocreraw CXX)
+add_library(ocreraw SHARED rawpack.cpp)
+target_compile_options(ocreraw PRIVATE -O3 -ffast-math)
+target_link_options(ocreraw PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
+target_link_libraries(ocreraw EGL)
