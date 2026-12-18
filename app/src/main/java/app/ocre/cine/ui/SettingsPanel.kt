@@ -518,9 +518,11 @@ private fun AboutPage(s: UiState) {
     FootNote("S-Log2/3 (Sony), LogC3/LogC4 (ARRI), V-Log (Panasonic), Canon Log 3 (Canon), F-Log/F-Log2 (Fujifilm), Log3G10 (RED), Film Gen 5 e DaVinci Intermediate (Blackmagic) e D-Log (DJI) são marcas dos respectivos fabricantes. O OCRE implementa as fórmulas publicadas para compatibilidade e não é afiliado a eles.")
 }
 
-/** Fundo opaco dos Ajustes: segura todos os toques e gestos (um clickable desligado deixava passar para a câmera). */
+/**
+ * Fundo opaco dos Ajustes como alvo de toque: o Compose entrega o evento só ao irmão de cima que tem pointerInput,
+ * então a câmera (irmã de baixo) não recebe toque nem pinça. Não consome nada: a rolagem das páginas continua
+ * funcionando (consumir aqui cancelava o arraste delas).
+ */
 private fun Modifier.consumeTouches(): Modifier = pointerInput(Unit) {
-    awaitPointerEventScope {
-        while (true) awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Final).changes.forEach { it.consume() }
-    }
+    awaitPointerEventScope { while (true) awaitPointerEvent() }
 }

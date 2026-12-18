@@ -151,10 +151,14 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
             try { ac.start(); audioRecord!!.startRecording() }
             catch (e: Exception) { Log.w("OcreRec", "áudio não iniciou", e); runCatching { ac.stop() }; releaseAudio(); audioUnavailable = true }
         }
+        audioCodec?.let { ac -> aThread = thread(name = "OcreAudio") { guarded("áudio") { audioLoop(ac) } } }
+        // o microfone do S23 leva ~0,2 s para entregar o 1º som: o vídeo só começa quando ele já está ouvindo,
+        // senão o arquivo abre com esse trecho mudo
+        if (audioCodec != null) micReady.await(600, java.util.concurrent.TimeUnit.MILLISECONDS)
         video.start()
         vThread = thread(name = "OcreVideoDrain") { guarded("vídeo") { drainVideo() } }
-        audioCodec?.let { ac -> aThread = thread(name = "OcreAudio") { guarded("áudio") { audioLoop(ac) } } }
     }
+    private val micReady = java.util.concurrent.CountDownLatch(1)
 
     /** Depois de [stop], os laços de saída desistem de esperar o fim do fluxo neste instante. */
     @Volatile private var stopDeadlineNs = Long.MAX_VALUE
@@ -177,10 +181,12 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
         val tmp = ShortArray(4096)
         val base = if (cfg.realtimeClock) AudioTimestamp.TIMEBASE_BOOTTIME else AudioTimestamp.TIMEBASE_MONOTONIC
         var lastPts = -1L
+        val pending = ArrayDeque<Pair<Long, ShortArray>>()
         while (running) {
             // lê o microfone sempre (o buffer dele não pode encher); só entrega ao AAC o que vem depois do 1º quadro
             val n = ar.read(tmp, 0, tmp.size)
             if (n > 0) {
+                micReady.countDown()
                 var peak = 0
                 for (i in 0 until n) peak = max(peak, abs(tmp[i].toInt()))
                 audioLevelDb = if (peak == 0) -90f else (20 * log10(peak / 32768.0)).toFloat()
@@ -188,16 +194,24 @@ class VideoRecorder(private val cfg: VideoConfig, private val fd: FileDescriptor
                     ts.nanoTime + (framesRead - ts.framePosition) * 1_000_000_000L / 48000
                 else nowClockNs()
                 framesRead += n / 2
+                // o tempo do 1º quadro só chega quando o codificador o entrega (~0,4 s depois em 4K): até lá o som
+                // fica guardado aqui (últimos 2 s) e depois entra no arquivo a partir do instante do 1º quadro
+                pending.addLast(ptsNs to tmp.copyOf(n))
+                while (pending.size > 1 && pending.last().first - pending.first().first > 2_000_000_000L) pending.removeFirst()
                 val v0 = firstVideoPtsNs
-                val pts = if (v0 < 0) -1 else (ptsNs - v0) / 1000
-                if (pts >= 0 && pts > lastPts) {
-                    val idx = ac.dequeueInputBuffer(20_000)
-                    if (idx >= 0) {
+                if (v0 >= 0) {
+                    while (pending.isNotEmpty()) {
+                        val (pNs, pcm) = pending.first()
+                        val pts = (pNs - v0) / 1000
+                        if (pts < 0 || pts <= lastPts) { pending.removeFirst(); continue }
+                        val idx = ac.dequeueInputBuffer(20_000)
+                        if (idx < 0) break   // codificador cheio: tenta de novo na próxima volta
                         val buf = ac.getInputBuffer(idx)!!
                         buf.clear()
-                        buf.asShortBuffer().put(tmp, 0, n)
-                        ac.queueInputBuffer(idx, 0, n * 2, pts, 0)
+                        buf.asShortBuffer().put(pcm)
+                        ac.queueInputBuffer(idx, 0, pcm.size * 2, pts, 0)
                         lastPts = pts
+                        pending.removeFirst()
                     }
                 }
             }

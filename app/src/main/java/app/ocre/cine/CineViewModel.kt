@@ -527,8 +527,9 @@ class CineViewModel(app: Application) : AndroidViewModel(app) {
                     camera.startSession(CaptureMode.SLOWMO, surf, false, null, false, s.cap.copy(fps = fps), videoSurface = rec.inputSurface)
                     slowDirect = true
                 } else {
-                    renderer.setEncoder(rec.inputSurface, size.width, size.height, tenBit = hlgPath)
+                    // codificador iniciado (e microfone já ouvindo) antes de o GL mandar o 1º quadro
                     rec.start()
+                    renderer.setEncoder(rec.inputSurface, size.width, size.height, tenBit = hlgPath)
                 }
                 if (rec.audioUnavailable) toast("Microfone indisponível: gravando sem som")
                 videoRec = rec; pendingRec = null
